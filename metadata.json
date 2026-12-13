@@ -1,0 +1,6 @@
+{
+  "name": "Smart Medicine Reminder",
+  "description": "Elderly-friendly 3-box medicine schedule, real-time alarm system, family caregiver alerts, and ESP32 hardware companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,530 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Security Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidViewerUids(uids, expectedOwnerId) {
+      return uids is list
+        && uids.size() >= 1
+        && uids.size() <= 6
+        && uids[0] is string
+        && uids[0] == expectedOwnerId;
+    }
+
+    function isPatientOwner(patientId) {
+      return isSignedIn() && request.auth.uid == patientId;
+    }
+
+    function isLinkedCaregiver(patientId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/patients/$(patientId)/caregivers/$(request.auth.uid));
+    }
+
+    function isValidAlarmTone(tone) {
+      return tone in ['chime', 'bell', 'pulse', 'melody', 'soft_harp'];
+    }
+
+    function isValidFamilyAlertTone(tone) {
+      return tone in ['urgent_siren', 'clinical_alert', 'emergency_bell'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'activePatientId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'role', 'activePatientId', 'fcmToken', 'timezoneName', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['patient', 'caregiver']
+        && data.activePatientId is string && isValidId(data.activePatientId)
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && (!('timezoneName' in data) || (data.timezoneName is string && data.timezoneName.size() <= 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareCode(data, code) {
+      return data.keys().hasAll(['code', 'patientId', 'patientName', 'createdAt'])
+        && data.keys().hasOnly(['code', 'patientId', 'patientName', 'createdAt'])
+        && data.code is string && data.code == code && data.code.size() >= 6 && data.code.size() <= 12 && data.code.matches('^[A-Z0-9]+$')
+        && data.patientId is string && data.patientId == request.auth.uid && isValidId(data.patientId)
+        && data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPatientSpace(data, patientId) {
+      return data.keys().hasAll([
+          'ownerId', 'patientName', 'careCode', 'viewerUids', 'followUpMinutes',
+          'alarmTone', 'largeText', 'notificationsEnabled', 'hardwareBridgeId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'patientName', 'careCode', 'viewerUids', 'followUpMinutes',
+          'alarmTone', 'alarmMode', 'alarmVolume', 'remindMeMinutes', 'familyAlertMinutes',
+          'usePerBoxSounds', 'box1Tone', 'box2Tone', 'box3Tone',
+          'customSoundName', 'box1CustomSoundName', 'box2CustomSoundName', 'box3CustomSoundName',
+          'timezoneName', 'timezoneOffsetMinutes',
+          'largeText', 'notificationsEnabled', 'hardwareBridgeId',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 100
+        && data.careCode is string && data.careCode.size() >= 6 && data.careCode.size() <= 12 && data.careCode.matches('^[A-Z0-9]+$')
+        && isValidViewerUids(data.viewerUids, patientId)
+        && data.followUpMinutes is number && data.followUpMinutes >= 1 && data.followUpMinutes <= 60
+        && isValidAlarmTone(data.alarmTone)
+        && (!('alarmMode' in data) || data.alarmMode in ['playlist', 'custom'])
+        && (!('alarmVolume' in data) || (data.alarmVolume is number && data.alarmVolume >= 10 && data.alarmVolume <= 100))
+        && (!('remindMeMinutes' in data) || (data.remindMeMinutes is number && data.remindMeMinutes >= 1 && data.remindMeMinutes <= 30))
+        && (!('familyAlertMinutes' in data) || (data.familyAlertMinutes is number && data.familyAlertMinutes >= 1 && data.familyAlertMinutes <= 60))
+        && (!('usePerBoxSounds' in data) || data.usePerBoxSounds is bool)
+        && (!('box1Tone' in data) || isValidAlarmTone(data.box1Tone))
+        && (!('box2Tone' in data) || isValidAlarmTone(data.box2Tone))
+        && (!('box3Tone' in data) || isValidAlarmTone(data.box3Tone))
+        && (!('customSoundName' in data) || (data.customSoundName is string && data.customSoundName.size() <= 120))
+        && (!('box1CustomSoundName' in data) || (data.box1CustomSoundName is string && data.box1CustomSoundName.size() <= 120))
+        && (!('box2CustomSoundName' in data) || (data.box2CustomSoundName is string && data.box2CustomSoundName.size() <= 120))
+        && (!('box3CustomSoundName' in data) || (data.box3CustomSoundName is string && data.box3CustomSoundName.size() <= 120))
+        && (!('timezoneName' in data) || (data.timezoneName is string && data.timezoneName.size() <= 80))
+        && (!('timezoneOffsetMinutes' in data) || (data.timezoneOffsetMinutes is number && data.timezoneOffsetMinutes >= -840 && data.timezoneOffsetMinutes <= 840))
+        && data.largeText is bool
+        && data.notificationsEnabled is bool
+        && data.hardwareBridgeId is string && data.hardwareBridgeId.size() >= 4 && data.hardwareBridgeId.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCaregiverLink(data, patientId, caregiverId) {
+      return data.keys().hasAll([
+          'patientId', 'caregiverId', 'caregiverName', 'relationship',
+          'careCodeUsed', 'notifyOnConfirm', 'notifyOnMissed', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'patientId', 'caregiverId', 'caregiverName', 'relationship',
+          'careCodeUsed', 'notifyOnConfirm', 'notifyOnMissed',
+          'familyAlertTone', 'familyAlertVolume', 'familyVibrationEnabled', 'createdAt'
+        ])
+        && data.patientId is string && data.patientId == patientId && isValidId(data.patientId)
+        && data.caregiverId is string && data.caregiverId == caregiverId && isValidId(data.caregiverId)
+        && data.caregiverName is string && data.caregiverName.size() >= 1 && data.caregiverName.size() <= 100
+        && data.relationship is string && data.relationship.size() >= 1 && data.relationship.size() <= 50
+        && data.careCodeUsed is string && data.careCodeUsed.size() >= 6 && data.careCodeUsed.size() <= 12 && data.careCodeUsed.matches('^[A-Z0-9]+$')
+        && data.notifyOnConfirm is bool
+        && data.notifyOnMissed is bool
+        && (!('familyAlertTone' in data) || isValidFamilyAlertTone(data.familyAlertTone))
+        && (!('familyAlertVolume' in data) || (data.familyAlertVolume is number && data.familyAlertVolume >= 10 && data.familyAlertVolume <= 100))
+        && (!('familyVibrationEnabled' in data) || data.familyVibrationEnabled is bool)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMedicineBox(data, patientId) {
+      return data.keys().hasAll([
+          'ownerId', 'viewerUids', 'boxNumber', 'periodLabel', 'medicineName',
+          'description', 'scheduledTime', 'enabled', 'repeatDaily',
+          'lastTakenDate', 'lastStatus', 'lastConfirmedAt', 'lastConfirmedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'viewerUids', 'boxNumber', 'periodLabel', 'medicineName',
+          'description', 'scheduledTime', 'enabled', 'repeatDaily',
+          'lastTakenDate', 'lastStatusDate', 'lastStatus', 'lastConfirmedAt', 'lastConfirmedBy',
+          'currentDoseId', 'scheduleVersion', 'modifiedAtMs', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && isValidViewerUids(data.viewerUids, patientId)
+        && data.boxNumber in [1, 2, 3]
+        && data.periodLabel in ['Morning', 'Afternoon', 'Evening']
+        && data.medicineName is string && data.medicineName.size() >= 1 && data.medicineName.size() <= 100
+        && data.description is string && data.description.size() <= 240
+        && data.scheduledTime is string && data.scheduledTime.size() == 5 && data.scheduledTime.matches('^([01]\\d|2[0-3]):([0-5]\\d)$')
+        && data.enabled is bool
+        && data.repeatDaily is bool
+        && data.lastTakenDate is string && data.lastTakenDate.size() <= 16
+        && (!('lastStatusDate' in data) || (data.lastStatusDate is string && data.lastStatusDate.size() <= 16))
+        && data.lastStatus in ['pending', 'taken', 'missed', 'snoozed', 'delayed']
+        && data.lastConfirmedAt is string && data.lastConfirmedAt.size() <= 64
+        && data.lastConfirmedBy in ['app', 'esp32', 'caregiver', '']
+        && (!('currentDoseId' in data) || isValidId(data.currentDoseId))
+        && (!('scheduleVersion' in data) || (data.scheduleVersion is number && data.scheduleVersion >= 1 && data.scheduleVersion <= 1000000))
+        && (!('modifiedAtMs' in data) || (data.modifiedAtMs is number && data.modifiedAtMs >= 0))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicineLog(data, patientId) {
+      return data.keys().hasAll([
+          'ownerId', 'viewerUids', 'boxNumber', 'periodLabel', 'medicineName',
+          'scheduledTime', 'status', 'confirmedBy', 'dateKey', 'notes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'viewerUids', 'boxNumber', 'periodLabel', 'medicineName',
+          'scheduledTime', 'status', 'confirmedBy', 'dateKey', 'doseId', 'notes', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && isValidViewerUids(data.viewerUids, patientId)
+        && data.boxNumber in [1, 2, 3]
+        && data.periodLabel in ['Morning', 'Afternoon', 'Evening']
+        && data.medicineName is string && data.medicineName.size() >= 1 && data.medicineName.size() <= 100
+        && data.scheduledTime is string && data.scheduledTime.size() == 5 && data.scheduledTime.matches('^([01]\\d|2[0-3]):([0-5]\\d)$')
+        && data.status in ['taken', 'missed', 'snoozed', 'delayed', 'edited']
+        && data.confirmedBy in ['app', 'esp32', 'caregiver']
+        && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('doseId' in data) || isValidId(data.doseId))
+        && data.notes is string && data.notes.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFamilyAlert(data, patientId) {
+      return data.keys().hasAll([
+          'ownerId', 'viewerUids', 'type', 'boxNumber', 'medicineName',
+          'message', 'acknowledged', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'viewerUids', 'type', 'boxNumber', 'medicineName',
+          'message', 'acknowledged', 'scheduledTime', 'dedupKey', 'alarmRequired',
+          'photoId', 'photoExpiresAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && isValidViewerUids(data.viewerUids, patientId)
+        && data.type in ['confirmed', 'unconfirmed', 'delayed', 'schedule_updated', 'photo_shared', 'hardware_offline', 'test']
+        && data.boxNumber in [1, 2, 3]
+        && data.medicineName is string && data.medicineName.size() >= 1 && data.medicineName.size() <= 100
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 280
+        && data.acknowledged is bool
+        && (!('scheduledTime' in data) || (data.scheduledTime is string && data.scheduledTime.size() == 5 && data.scheduledTime.matches('^([01]\\d|2[0-3]):([0-5]\\d)$')))
+        && (!('dedupKey' in data) || (data.dedupKey is string && data.dedupKey.size() <= 160))
+        && (!('alarmRequired' in data) || data.alarmRequired is bool)
+        && (!('photoId' in data) || (data.photoId is string && data.photoId.size() <= 128))
+        && (!('photoExpiresAtMs' in data) || (data.photoExpiresAtMs is number && data.photoExpiresAtMs >= 0))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPhotoShare(data, patientId, photoId) {
+      return data.keys().hasAll([
+          'photoId', 'ownerId', 'patientName', 'recipientUids', 'boxNumber',
+          'medicineName', 'photoToken', 'uploadedAtMs', 'expiresAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'photoId', 'ownerId', 'patientName', 'recipientUids', 'boxNumber',
+          'medicineName', 'photoToken', 'uploadedAtMs', 'expiresAtMs', 'createdAt'
+        ])
+        && data.photoId is string && data.photoId == photoId && isValidId(data.photoId)
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 100
+        && isValidViewerUids(data.recipientUids, patientId)
+        && data.boxNumber in [0, 1, 2, 3]
+        && data.medicineName is string && data.medicineName.size() <= 100
+        && data.photoToken is string && data.photoToken.size() >= 8 && data.photoToken.size() <= 128
+        && data.uploadedAtMs is number && data.uploadedAtMs > 0
+        && data.expiresAtMs is number && data.expiresAtMs == data.uploadedAtMs + 3600000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHardwareState(data, patientId) {
+      return data.keys().hasAll([
+          'ownerId', 'viewerUids', 'esp32Connected', 'wifiConnected', 'wifiSsid',
+          'wifiRssi', 'rtcSynced', 'rtcTimeIso', 'rtcDriftSeconds',
+          'buzzerActive', 'led1', 'led2', 'led3', 'lastHeartbeatAt',
+          'firmwareVersion', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'viewerUids', 'esp32Connected', 'wifiConnected', 'wifiSsid',
+          'wifiRssi', 'rtcSynced', 'rtcTimeIso', 'rtcDriftSeconds',
+          'buzzerActive', 'led1', 'led2', 'led3', 'lastHeartbeatAt',
+          'firmwareVersion', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == patientId && isValidId(data.ownerId)
+        && isValidViewerUids(data.viewerUids, patientId)
+        && data.esp32Connected is bool
+        && data.wifiConnected is bool
+        && data.wifiSsid is string && data.wifiSsid.size() <= 64
+        && data.wifiRssi is number && data.wifiRssi >= -120 && data.wifiRssi <= 0
+        && data.rtcSynced is bool
+        && data.rtcTimeIso is string && data.rtcTimeIso.size() <= 64
+        && data.rtcDriftSeconds is number && data.rtcDriftSeconds >= -86400 && data.rtcDriftSeconds <= 86400
+        && data.buzzerActive is bool
+        && data.led1 is bool
+        && data.led2 is bool
+        && data.led3 is bool
+        && data.lastHeartbeatAt is string && data.lastHeartbeatAt.size() <= 64
+        && data.firmwareVersion is string && data.firmwareVersion.size() <= 32
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'activePatientId', 'fcmToken', 'timezoneName', 'updatedAt']);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && isSignedIn() && request.auth.uid == userId;
+        allow list: if false;
+        allow create: if isValidId(userId) && isValidId(docId)
+          && isVerifiedUser()
+          && request.auth.uid == userId
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(docId)
+          && isVerifiedUser()
+          && request.auth.uid == userId
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    match /careCodes/{code} {
+      allow get: if isValidId(code) && isSignedIn();
+      allow list: if false;
+      allow create: if isValidId(code)
+        && isVerifiedUser()
+        && isValidCareCode(incoming(), code)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(code)
+        && isVerifiedUser()
+        && existing().patientId == request.auth.uid
+        && isValidCareCode(incoming(), code)
+        && incoming().code == existing().code
+        && incoming().patientId == existing().patientId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['patientName']);
+      allow delete: if isValidId(code) && isVerifiedUser() && existing().patientId == request.auth.uid;
+    }
+
+    match /patients/{patientId} {
+      allow get: if isValidId(patientId) && (isPatientOwner(patientId) || isLinkedCaregiver(patientId));
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().viewerUids);
+      allow create: if isValidId(patientId)
+        && isVerifiedUser()
+        && isPatientOwner(patientId)
+        && isValidPatientSpace(incoming(), patientId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(patientId)
+        && isVerifiedUser()
+        && isValidPatientSpace(incoming(), patientId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isPatientOwner(patientId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'patientName', 'careCode', 'viewerUids', 'followUpMinutes', 'alarmTone',
+            'alarmMode', 'alarmVolume', 'remindMeMinutes', 'familyAlertMinutes',
+            'usePerBoxSounds', 'box1Tone', 'box2Tone', 'box3Tone',
+            'customSoundName', 'box1CustomSoundName', 'box2CustomSoundName', 'box3CustomSoundName',
+            'timezoneName', 'timezoneOffsetMinutes',
+            'largeText', 'notificationsEnabled', 'hardwareBridgeId', 'updatedAt'
+          ]))
+          ||
+          (isLinkedCaregiver(patientId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['viewerUids', 'updatedAt'])
+            && incoming().viewerUids.hasAll(existing().viewerUids)
+            && request.auth.uid in incoming().viewerUids)
+        );
+      allow delete: if false;
+
+      match /caregivers/{caregiverId} {
+        allow get: if isValidId(patientId) && isValidId(caregiverId)
+          && (isPatientOwner(patientId) || request.auth.uid == caregiverId);
+        allow list: if isSignedIn() && (existing().patientId == request.auth.uid || existing().caregiverId == request.auth.uid);
+        allow create: if isValidId(patientId) && isValidId(caregiverId)
+          && isVerifiedUser()
+          && request.auth.uid == caregiverId
+          && isValidCaregiverLink(incoming(), patientId, caregiverId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId))
+          && exists(/databases/$(database)/documents/careCodes/$(incoming().careCodeUsed))
+          && get(/databases/$(database)/documents/careCodes/$(incoming().careCodeUsed)).data.patientId == patientId;
+        allow update: if isValidId(patientId) && isValidId(caregiverId)
+          && isVerifiedUser()
+          && request.auth.uid == caregiverId
+          && isValidCaregiverLink(incoming(), patientId, caregiverId)
+          && incoming().patientId == existing().patientId
+          && incoming().caregiverId == existing().caregiverId
+          && incoming().careCodeUsed == existing().careCodeUsed
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'caregiverName', 'relationship', 'notifyOnConfirm', 'notifyOnMissed',
+            'familyAlertTone', 'familyAlertVolume', 'familyVibrationEnabled'
+          ]);
+        allow delete: if isValidId(patientId) && isValidId(caregiverId)
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || request.auth.uid == caregiverId);
+      }
+
+      match /boxes/{boxId} {
+        allow get: if isValidId(patientId) && isValidId(boxId)
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId));
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().viewerUids);
+        allow create: if isValidId(patientId) && boxId in ['box_1', 'box_2', 'box_3']
+          && isVerifiedUser()
+          && isPatientOwner(patientId)
+          && isValidMedicineBox(incoming(), patientId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId));
+        allow update: if isValidId(patientId) && boxId in ['box_1', 'box_2', 'box_3']
+          && isVerifiedUser()
+          && isValidMedicineBox(incoming(), patientId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().boxNumber == existing().boxNumber
+          && incoming().periodLabel == existing().periodLabel
+          && incoming().updatedAt == request.time
+          && (
+            ((isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'medicineName', 'description', 'scheduledTime', 'enabled', 'repeatDaily',
+                'lastStatus', 'lastStatusDate', 'lastTakenDate', 'lastConfirmedAt', 'lastConfirmedBy',
+                'currentDoseId', 'scheduleVersion', 'modifiedAtMs', 'updatedAt'
+              ])
+              && incoming().lastStatus == 'pending'
+              && incoming().lastTakenDate == ''
+              && incoming().lastConfirmedAt == ''
+              && incoming().lastConfirmedBy == '')
+            ||
+            ((isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'lastTakenDate', 'lastStatus', 'lastStatusDate', 'lastConfirmedAt', 'lastConfirmedBy',
+                'currentDoseId', 'updatedAt'
+              ]))
+            ||
+            (isPatientOwner(patientId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['viewerUids', 'updatedAt']))
+            ||
+            (isLinkedCaregiver(patientId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['viewerUids', 'updatedAt'])
+              && incoming().viewerUids.hasAll(existing().viewerUids)
+              && request.auth.uid in incoming().viewerUids)
+          );
+        allow delete: if false;
+      }
+
+      match /logs/{logId} {
+        allow get: if isValidId(patientId) && isValidId(logId)
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId));
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().viewerUids);
+        allow create: if isValidId(patientId) && isValidId(logId)
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+          && isValidMedicineLog(incoming(), patientId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId));
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isValidId(patientId) && isValidId(alertId)
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId));
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().viewerUids);
+        allow create: if isValidId(patientId) && isValidId(alertId)
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+          && isValidFamilyAlert(incoming(), patientId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId));
+        allow update: if isValidId(patientId) && isValidId(alertId)
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+          && isValidFamilyAlert(incoming(), patientId)
+          && existing().acknowledged == false
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged']);
+        allow delete: if false;
+      }
+
+      match /photoShares/{photoId} {
+        allow get: if isValidId(patientId) && isValidId(photoId)
+          && (isPatientOwner(patientId) || (isLinkedCaregiver(patientId) && request.auth.uid in existing().recipientUids));
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().recipientUids);
+        allow create: if isValidId(patientId) && isValidId(photoId)
+          && isVerifiedUser()
+          && isPatientOwner(patientId)
+          && isValidPhotoShare(incoming(), patientId, photoId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId));
+        allow update: if false;
+        allow delete: if isValidId(patientId) && isValidId(photoId)
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || (isLinkedCaregiver(patientId) && request.time.toMillis() >= existing().expiresAtMs));
+      }
+
+      match /hardware/{deviceId} {
+        allow get: if isValidId(patientId) && isValidId(deviceId)
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId));
+        allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || request.auth.uid in existing().viewerUids);
+        allow create: if isValidId(patientId) && deviceId == 'esp32_main'
+          && isVerifiedUser()
+          && isPatientOwner(patientId)
+          && isValidHardwareState(incoming(), patientId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/patients/$(patientId));
+        allow update: if isValidId(patientId) && deviceId == 'esp32_main'
+          && isVerifiedUser()
+          && (isPatientOwner(patientId) || isLinkedCaregiver(patientId))
+          && isValidHardwareState(incoming(), patientId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'viewerUids', 'esp32Connected', 'wifiConnected', 'wifiSsid', 'wifiRssi',
+            'rtcSynced', 'rtcTimeIso', 'rtcDriftSeconds', 'buzzerActive',
+            'led1', 'led2', 'led3', 'lastHeartbeatAt', 'firmwareVersion', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+    }
+  }
+}
